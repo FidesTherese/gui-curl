@@ -1,0 +1,10 @@
+# Local design documents; directory guides stay tracked.
+**/*.md
+!README.md
+!**/README.md
+
+.venv*/
+__pycache__/
+.ruff_cache/
+node_modules/
+web/dist/

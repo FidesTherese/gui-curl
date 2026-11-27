@@ -1,0 +1,2 @@
+# Keep the same text line endings when this project is used from Windows and Linux.
+* text=auto eol=lf
