@@ -7,8 +7,8 @@
 
 ## What the package does
 
-`request.py` checks and normalizes the request form. `transport.py` sends it through libcurl and returns the status, headers, body bytes, and timings. `server.py` serves the Vue build and accepts requests from its own browser page. The local service calls the request engine, not the other way around.
+`desktop.py` opens the native window and loads the Vue build from the app files. `desktop_api.py` translates messages from the window to requests and results. `request.py` validates the request, and `transport.py` sends it through libcurl. The request engine does not depend on Qt and no component starts an HTTP listener.
 
-Run `python -m gui_curl` from the project root after completing the [setup steps](../README.md#requirements).
+Run an extracted executable, or follow the [source setup steps](../README.md#build-and-test-from-source) and use `python -m gui_curl`.
 
 [↑ Back to Table of Contents](#table-of-contents)

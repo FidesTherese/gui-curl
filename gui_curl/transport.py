@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 from math import ceil
+from threading import Event
 from typing import TypedDict
 
 import certifi
@@ -40,7 +41,7 @@ class HttpResponse(TypedDict):
 class RequestTimeout(TimeoutError):
     """Report the original destination and any status received before a timeout.
 
-    The browser service reads the details directly instead of parsing the text.
+    The desktop bridge reads the details directly instead of parsing the text.
 
     Args:
         request: Validated HttpRequest carrying the target and configured seconds.
@@ -67,10 +68,17 @@ class RequestTimeout(TimeoutError):
         )
 
 
+class RequestCancelled(Exception):
+    """Report that the caller chose to stop the transfer.
+
+    This does not imply that the destination received nothing or made no changes.
+    """
+
+
 class TransferError(Exception):
     """Describe an unfinished transfer other than a timeout.
 
-    The local service uses `code` to distinguish a response limit from other
+    The desktop bridge uses `code` to distinguish a response limit from other
     failures. The timing and status fields describe only what was received.
 
     Args:
@@ -174,7 +182,7 @@ class ResponseCapture:
         return len(chunk)
 
 
-def send_request(request: HttpRequest) -> HttpResponse:
+def send_request(request: HttpRequest, cancel: Event | None = None) -> HttpResponse:
     """Send one HTTP(S) request and return its response and timing information.
 
     The function uses a fresh libcurl handle and closes it before returning.
@@ -184,6 +192,7 @@ def send_request(request: HttpRequest) -> HttpResponse:
         request: An HttpRequest with a normalized URL, resolved port, method,
             ordered header name/value pairs, UTF-8 bytes or None, numeric timeout,
             and a Boolean redirect choice. Use parse_request to validate inputs.
+        cancel: Optional event that, when set, stops the transfer at a progress check.
 
     Returns:
         An HttpResponse with integer `status`, final `url`, ordered `headers`
@@ -192,12 +201,18 @@ def send_request(request: HttpRequest) -> HttpResponse:
 
     Raises:
         RequestTimeout: If the configured time expires before transfer completion.
+        RequestCancelled: If the caller sets the cancellation event.
         TransferError: If libcurl cannot complete the transfer or a size limit is exceeded.
     """
+    if cancel is not None and cancel.is_set():
+        raise RequestCancelled
     curl = pycurl.Curl()
     capture = ResponseCapture()
     try:
         _configure_transfer(curl, request, capture)
+        if cancel is not None:
+            curl.setopt(pycurl.NOPROGRESS, 0)
+            curl.setopt(pycurl.XFERINFOFUNCTION, lambda *_: int(cancel.is_set()))
         curl.perform()
         return {
             "status": curl.getinfo(pycurl.RESPONSE_CODE),
@@ -211,6 +226,12 @@ def send_request(request: HttpRequest) -> HttpResponse:
             "redirect_count": curl.getinfo(pycurl.REDIRECT_COUNT),
         }
     except pycurl.error as error:
+        if (
+            error.args[0] == pycurl.E_ABORTED_BY_CALLBACK
+            and cancel is not None
+            and cancel.is_set()
+        ):
+            raise RequestCancelled from error
         status = curl.getinfo(pycurl.RESPONSE_CODE) or None
         if error.args[0] == pycurl.E_OPERATION_TIMEDOUT:
             raise RequestTimeout(request, status) from error

@@ -1,6 +1,7 @@
 <script setup>
-import { computed, ref, shallowRef } from 'vue'
+import { computed, onMounted, ref, shallowRef } from 'vue'
 import { RAW_PREVIEW_LENGTH, readResponseBody } from './preview.js'
+import { connectWorkbench, runResponseAction, sendThroughWorkbench } from './native.js'
 
 const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
 const headerLimit = 64
@@ -19,12 +20,22 @@ const bodyDraft = ref('')
 const timeout = ref(30)
 const followRedirects = ref(false)
 const sending = ref(false)
+const connected = ref(false)
 const response = shallowRef(null)
 const responseBody = shallowRef(null)
 const failure = shallowRef(null)
 const view = ref('Preview')
-const copyNotice = ref('')
+const actionNotice = ref('')
 let nextHeaderId = 1
+
+onMounted(() => {
+  connectWorkbench().then((bridge) => {
+    bridge.confirmInterfaceReady()
+    connected.value = true
+  }).catch(() => {
+    failure.value = { message: 'Open GUI Curl from its desktop executable to send a request.' }
+  })
+})
 
 const chosenMethod = computed(() => method.value === 'custom' ? customMethod.value.trim() : method.value)
 const showBody = computed(() => chosenMethod.value !== 'HEAD' && bodyMode.value !== 'none')
@@ -37,7 +48,7 @@ const statusTone = computed(() => {
  * Adds a blank header field to the request draft.
  *
  * The stable row number lets keyboard focus stay with the right input when
- * a different header is removed. The server caps the list at 64 fields.
+ * a different header is removed. The request engine accepts up to 64 fields.
  */
 function addHeader() {
   if (headerRows.value.length < headerLimit) {
@@ -56,14 +67,14 @@ function removeHeader(id) {
 }
 
 /**
- * Builds the Python service's request envelope without changing the form.
+ * Builds the request message for the native window without changing the form.
  *
  * Blank header rows are omitted. A body preset supplies Content-Type only when
  * the user did not add that header. An empty body is distinct from no body.
  * @returns {{url: string, method: string, headers: {name: string, value: string}[],
  *   body: string | null, timeout_seconds: number, follow_redirects: boolean}}
  *   The target URL, method, ordered headers, optional UTF-8 text body, timeout
- *   in seconds, and redirect choice. The service validates all fields.
+ *   in seconds, and redirect choice. The request engine validates all fields.
  */
 function buildRequest() {
   const headers = headerRows.value
@@ -89,33 +100,28 @@ function buildRequest() {
  * issue another request and the page announces that it is waiting.
  */
 async function submitRequest() {
-  if (sending.value) return
+  if (sending.value || !connected.value) return
   sending.value = true
   response.value = null
   responseBody.value = null
   failure.value = null
   view.value = 'Preview'
-  copyNotice.value = ''
+  actionNotice.value = ''
   try {
     const payload = buildRequest()
     if (payload.headers.length > headerLimit) {
       failure.value = { message: 'The body format adds a Content-Type header. Remove a header or use an existing row for Content-Type.' }
       return
     }
-    const reply = await fetch('/api/request', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
-    const result = await reply.json()
-    if (reply.ok) {
-      responseBody.value = readResponseBody(result)
-      response.value = result
+    const result = await sendThroughWorkbench(payload)
+    if (result.ok) {
+      responseBody.value = readResponseBody(result.response)
+      response.value = result.response
     } else {
-      failure.value = result
+      failure.value = result.error
     }
   } catch {
-    failure.value = { message: 'GUI Curl could not read the result. Check that the local app is still running.' }
+    failure.value = { message: 'GUI Curl could not read the result. Close and reopen the desktop app to try again.' }
   } finally {
     sending.value = false
   }
@@ -135,37 +141,35 @@ function formatDuration(duration) {
 /**
  * Copies the full decoded response text, not just the visible preview.
  *
- * The user sees a message if the browser disallows writing to the clipboard.
+ * The native window writes to the clipboard after the user clicks Copy.
  */
 async function copyResponseText() {
   const text = responseBody.value?.raw
   if (!text) return
   try {
-    await navigator.clipboard.writeText(text)
-    copyNotice.value = 'Raw text copied.'
+    const copied = await runResponseAction('copyText', text)
+    actionNotice.value = copied ? 'Raw text copied.' : 'The text could not be copied. You can still save the response.'
   } catch {
-    copyNotice.value = 'The browser blocked copying. You can still download the response.'
+    actionNotice.value = 'The text could not be copied. You can still save the response.'
   }
 }
 
 /**
- * Downloads the response bytes without using a filename supplied by the server.
+ * Opens a system file picker to save the full response body.
  *
- * The browser receives an attachment, never a live document from the target.
- * The temporary in-memory URL is released after the browser begins the download.
+ * The native window owns the bytes and uses a locally chosen filename,
+ * not a path supplied by the server or the renderer.
  */
-function downloadResponse() {
+async function saveResponseBody() {
   const body = responseBody.value
   if (!body?.bytes.length) return
   const extension = body.kind === 'json' ? 'json' : body.kind === 'text' ? 'txt' : 'bin'
-  const objectUrl = URL.createObjectURL(new Blob([body.bytes], { type: 'application/octet-stream' }))
-  const link = document.createElement('a')
-  link.href = objectUrl
-  link.download = `response.${extension}`
-  document.body.append(link)
-  link.click()
-  link.remove()
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+  try {
+    const status = await runResponseAction('saveResponse', extension)
+    actionNotice.value = status === 'saved' ? 'Response saved.' : status === 'failed' ? 'The response could not be saved.' : ''
+  } catch {
+    actionNotice.value = 'The response could not be saved.'
+  }
 }
 </script>
 
@@ -252,7 +256,7 @@ function downloadResponse() {
         </section>
 
         <div class="send-row">
-          <button class="button primary" type="submit" :disabled="sending">{{ sending ? 'Sending…' : 'Send request' }}</button>
+          <button class="button primary" type="submit" :disabled="sending || !connected">{{ sending ? 'Sending…' : 'Send request' }}</button>
         </div>
       </form>
 
@@ -262,7 +266,7 @@ function downloadResponse() {
             <h2 id="response-title">Response</h2>
             <p>Inspect the status, timing, headers, and body.</p>
           </div>
-          <button v-if="responseBody?.bytes.length" class="button secondary compact" type="button" @click="downloadResponse">Download</button>
+          <button v-if="responseBody?.bytes.length" class="button secondary compact" type="button" @click="saveResponseBody">Save body</button>
         </div>
 
         <div v-if="sending" class="response-placeholder" role="status">
@@ -299,7 +303,7 @@ function downloadResponse() {
             </div>
             <button v-if="responseBody.raw" class="button secondary compact" type="button" @click="copyResponseText">Copy raw text</button>
           </div>
-          <p v-if="copyNotice" class="hint copy-notice" role="status">{{ copyNotice }}</p>
+          <p v-if="actionNotice" class="hint copy-notice" role="status">{{ actionNotice }}</p>
 
           <template v-if="view === 'Headers'">
             <table v-if="response.headers.length" class="response-headers" aria-label="Response headers">
@@ -309,12 +313,12 @@ function downloadResponse() {
             <p v-else class="response-placeholder">No response headers were received.</p>
           </template>
           <div v-else-if="responseBody.kind === 'empty'" class="response-placeholder"><p>This response has no body.</p></div>
-          <div v-else-if="responseBody.kind === 'binary'" class="response-placeholder"><p>This response is not readable as text. Download it to keep the bytes.</p></div>
+          <div v-else-if="responseBody.kind === 'binary'" class="response-placeholder"><p>This response is not readable as text. Save it to keep the bytes.</p></div>
           <template v-else>
             <p class="preview-caption">{{ view === 'Raw' ? 'Raw response text' : responseBody.kind === 'json' ? 'Formatted JSON' : 'Response text' }}</p>
             <pre v-if="view === 'Preview' && responseBody.tokens" class="body-preview mono" tabindex="0" aria-label="Formatted JSON"><span v-for="(token, index) in responseBody.tokens" :key="index" :class="`json-${token.kind}`">{{ token.text }}</span></pre>
             <pre v-else class="body-preview mono" tabindex="0" aria-label="Response body">{{ view === 'Raw' ? responseBody.raw.slice(0, RAW_PREVIEW_LENGTH) : responseBody.preview }}</pre>
-            <p v-if="view === 'Raw' ? responseBody.raw.length > RAW_PREVIEW_LENGTH : responseBody.previewTruncated" class="hint preview-limit">The preview is shortened. Download the response for the full body.</p>
+            <p v-if="view === 'Raw' ? responseBody.raw.length > RAW_PREVIEW_LENGTH : responseBody.previewTruncated" class="hint preview-limit">The preview is shortened. Save the response for the full body.</p>
           </template>
         </template>
         <div v-else class="response-placeholder">

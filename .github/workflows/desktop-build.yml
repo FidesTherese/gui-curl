@@ -1,0 +1,56 @@
+name: Build desktop executables
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            release: windows-x86_64
+            python: '3.14'
+          - os: ubuntu-24.04
+            release: linux-x86_64
+            python: '3.12'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libnss3 libnspr4 libx11-xcb1 libxcb-cursor0 libxkbcommon-x11-0 libxkbfile1 libxcb-shape0 libgbm1 libasound2t64 libpulse0 libatk-bridge2.0-0t64 libcups2t64
+      - name: Install release tools
+        run: |
+          python -m pip install --only-binary=:all: -r requirements-release.txt
+      - name: Test Python requests
+        run: python -m unittest discover -s tests
+      - name: Build and test Vue
+        run: |
+          npm --prefix web ci
+          npm --prefix web test
+          npm --prefix web run build
+      - name: Build native release archive
+        run: python packaging/build_desktop.py --skip-web
+      - name: Upload the release archive and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-curl-${{ matrix.release }}
+          path: packaging/release/gui-curl-${{ matrix.release }}.*
+          if-no-files-found: error
+          compression-level: 0
